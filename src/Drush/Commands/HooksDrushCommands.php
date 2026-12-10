@@ -43,7 +43,7 @@ final class HooksDrushCommands extends DrushCommands {
   #[CLI\Hook(type: 'post-command', target: 'site:install')]
   public function postSiteInstall() {
     $uri = $this->input()->getOption('uri');
-    $this->localMachineHelper()->execute(['drush', 'cim', "--uri=$uri", '-y']);
+    $this->localMachineHelper()->execute([$this->getConfig()->drushScript(), 'cim', "--uri=$uri", '-y']);
   }
 
 }
