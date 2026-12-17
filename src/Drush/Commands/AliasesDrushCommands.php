@@ -21,6 +21,8 @@ use Symfony\Component\Yaml\Yaml;
  * environment are set in drush config (`sws.acsf.hosts`) as a single host or
  * a list. With a list, sites are spread across the hosts, and each site keeps
  * the host it already has so alias files don't churn between builds.
+ * `drush sws:acsf:update-hosts` fills the hosts with each environment's
+ * active webheads from the Acquia Cloud API.
  *
  * Aliases are named @site.dev, @site.test and @site.live. Aliases for sites
  * that no longer exist are removed. If an environment can't be read, its

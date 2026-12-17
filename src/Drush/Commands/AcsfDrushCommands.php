@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Drupal\SwsDrush\Drush\Commands;
 
+use AcquiaCloudApi\Exception\ApiErrorException;
 use Consolidation\SiteAlias\SiteAliasInterface;
 use Consolidation\SiteAlias\SiteAliasManagerInterface;
+use Drupal\SwsDrush\Helpers\AcquiaApi;
 use Drush\Attributes as CLI;
 use Drush\Boot\DrupalBootLevels;
 use Drush\Commands\AutowireTrait;
@@ -13,11 +15,15 @@ use Drush\Commands\DrushCommands;
 use Drush\Drush;
 use Drush\Exceptions\CommandFailedException;
 use GuzzleHttp\Client;
+use GuzzleHttp\Exception\GuzzleException;
 use Symfony\Component\Console\Helper\ProgressBar;
+use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\NullOutput;
+use Symfony\Component\Filesystem\Path;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
+use Symfony\Component\Yaml\Yaml;
 
 /**
  * Run database updates and config imports across every site in parallel.
@@ -32,14 +38,21 @@ use Symfony\Component\Process\Process;
  *
  * Progress is saved to a state file in the log directory after every site, so
  * an interrupted run (computer crash, closed laptop, Ctrl+C) can be picked up
- * with --resume. If the network drops mid-run, the workers pause until the
- * webhosts are reachable again instead of burning through every site's
+ * with --resume.
+ *
+ * Every webhead of an environment can run any of its sites, so the host in
+ * each alias is only a default. When `sws.acsf.hosts.<env>` lists the
+ * webheads (see sws:acsf:update-hosts), or --hosts is given, a site is sent
+ * to the least busy webhead at the moment it starts. If a webhead stops
+ * accepting SSH connections, it is left out until it is reachable again and
+ * the other webheads carry on, instead of every site burning through its
  * retries.
  */
 #[CLI\Bootstrap(level: DrupalBootLevels::NONE)]
 final class AcsfDrushCommands extends DrushCommands {
 
   use AutowireTrait;
+  use SwsCommandsTrait;
 
   /**
    * Set when the user presses Ctrl+C. No new sites are started.
@@ -78,6 +91,13 @@ final class AcsfDrushCommands extends DrushCommands {
    */
   private $lock = NULL;
 
+  /**
+   * Webheads that sites are spread across. Empty to use each alias's host.
+   *
+   * @var string[]
+   */
+  private array $hostPool = [];
+
   public function __construct(
     private readonly SiteAliasManagerInterface $siteAliasManager,
   ) {
@@ -91,11 +111,14 @@ final class AcsfDrushCommands extends DrushCommands {
   #[CLI\Option(name: 'env', description: 'ACSF environment: dev, test, or live.')]
   #[CLI\Option(name: 'concurrency', description: 'Number of sites to update at the same time. Defaults to 3 on dev and test, which share a single staging host, and 10 on live.')]
   #[CLI\Option(name: 'max-per-host', description: 'Maximum number of simultaneous sites on a single webhost. 0 for no limit.')]
+  #[CLI\Option(name: 'hosts', description: 'Comma separated webhead host names to spread the sites across. Defaults to sws.acsf.hosts.<env> config.')]
+  #[CLI\Option(name: 'use-alias-hosts', description: 'Run each site on the host in its alias instead of spreading sites across the webheads.')]
   #[CLI\Option(name: 'separate-db-config', description: 'Run all database updates first across all sites before starting config imports.')]
   #[CLI\Option(name: 'delay-config-import', description: 'Delay the configuration import by the given number of seconds. Only with --separate-db-config.')]
   #[CLI\Option(name: 'delay-between-sites', description: 'Seconds each worker waits before starting its next site.')]
   #[CLI\Option(name: 'attempts', description: 'Number of times to try each site before marking it as failed.')]
   #[CLI\Option(name: 'timeout', description: 'Maximum seconds for a single site attempt. 0 for no limit.')]
+  #[CLI\Option(name: 'idle-timeout', description: 'Stop a site attempt that produces no output for this many seconds, so a stuck connection is retried. 0 for no limit. Each attempt\'s log records its longest silence.')]
   #[CLI\Option(name: 'sites', description: 'Comma separated list of site names to limit the update to.')]
   #[CLI\Option(name: 'log-dir', description: 'Directory to write each site\'s output and progress to. Defaults to a new directory in ~/.drush/cs-update.')]
   #[CLI\Option(name: 'resume', description: 'Resume an interrupted run. Pass the log directory of the run, or "last" for the most recent unfinished run. Previously failed sites are tried again.')]
@@ -104,6 +127,7 @@ final class AcsfDrushCommands extends DrushCommands {
   #[CLI\Option(name: 'slack-channel', description: 'An encoded ID or channel name that represents a channel, private group, or IM channel to send the message to.')]
   #[CLI\Usage(name: 'drush sws:acsf:update-environment --env=test --concurrency=12', description: 'Run `drush deploy` on every test site, 12 at a time.')]
   #[CLI\Usage(name: 'drush sws:acsf:update-environment --env=live --separate-db-config --delay-config-import=600', description: 'Run updatedb on all live sites, wait 10 minutes, then import config.')]
+  #[CLI\Usage(name: 'drush sws:acsf:update-environment --env=live --hosts=web-1.example.com,web-2.example.com', description: 'Spread the live sites across two specific webheads.')]
   #[CLI\Usage(name: 'drush sws:acsf:update-environment --env=dev --sites=foo,bar', description: 'Only update the foo and bar dev sites.')]
   #[CLI\Usage(name: 'drush sws:acsf:update-environment --env=dev --simulate', description: 'Show what would run without running it.')]
   #[CLI\Usage(name: 'drush sws:acsf:update-environment --resume=last', description: 'Pick up the most recent unfinished run where it left off.')]
@@ -111,11 +135,14 @@ final class AcsfDrushCommands extends DrushCommands {
     'env' => 'dev',
     'concurrency' => NULL,
     'max-per-host' => 0,
+    'hosts' => NULL,
+    'use-alias-hosts' => FALSE,
     'separate-db-config' => FALSE,
     'delay-config-import' => 0,
     'delay-between-sites' => 0,
     'attempts' => 3,
     'timeout' => 1800,
+    'idle-timeout' => 120,
     'sites' => NULL,
     'log-dir' => NULL,
     'resume' => NULL,
@@ -134,13 +161,14 @@ final class AcsfDrushCommands extends DrushCommands {
     $env = $this->state['env'];
     $stack = $this->state['stack'];
     $options['concurrency'] ??= $env === 'live' ? 10 : 3;
-    $hosts = array_unique(array_map(fn(SiteAliasInterface $alias) => (string) $alias->get('host'), $sites));
+    $this->hostPool = $this->resolveHostPool($env, $options);
+    $hosts = $this->hostPool ?: array_unique(array_map(fn(SiteAliasInterface $alias) => (string) $alias->get('host'), $sites));
 
     $this->io()
       ->title(($options['resume'] ? 'Resuming' : 'Updating') . " $stack.01$env");
     $this->io()->definitionList(
       ['Sites' => count($sites)],
-      ['Webhosts' => count($hosts)],
+      ['Webhosts' => sprintf('%d (%s)', count($hosts), $this->hostPool ? 'shared: ' . implode(', ', array_map($this->shortHost(...), $this->hostPool)) : 'from each alias')],
       ['Concurrency' => (int) $options['concurrency']],
       ['Logs' => $this->logDir],
     );
@@ -346,9 +374,11 @@ final class AcsfDrushCommands extends DrushCommands {
     $maxAttempts = max(1, (int) $options['attempts']);
     $delay = max(0, (float) $options['delay-between-sites']);
     $timeout = (float) $options['timeout'] ?: NULL;
+    $idleTimeout = (float) $options['idle-timeout'] ?: NULL;
     $connectionRetries = max(0, (int) $options['connection-retries']);
 
     $queue = $this->buildQueue($sites);
+    $port = $this->sshPort(reset($sites));
 
     // Each running job keyed by worker slot.
     $running = [];
@@ -356,12 +386,20 @@ final class AcsfDrushCommands extends DrushCommands {
     $slotReadyAt = array_fill(0, $concurrency, 0.0);
     // Number of running jobs on each host.
     $hostLoad = [];
+    // Number of sites started on each host, to rotate between equally busy
+    // hosts.
+    $hostStarts = [];
     $completed = $total - count($queue);
     $failed = [];
     $lastDecile = (int) floor($completed / $total * 10);
-    // Set while the network is down: the host being probed and when to next
-    // check it.
-    $outage = NULL;
+    // Hosts that stopped accepting connections, keyed by host, with when to
+    // next check if they are back.
+    $down = [];
+    // Every host the sites can run on.
+    $allHosts = $this->hostPool ?: array_values(array_unique(array_column($queue, 'pinnedHost')));
+    // Set while every host is unreachable and Slack has been told so. Single
+    // hosts coming and going are only shown in the terminal.
+    $pauseNotified = FALSE;
 
     $this->io()
       ->section(sprintf('Running `drush %s` on %d sites', $command, count($queue)) . ($completed ? " ($completed already done)" : ''));
@@ -380,9 +418,9 @@ final class AcsfDrushCommands extends DrushCommands {
         try {
           $process->checkTimeout();
         }
-        catch (ProcessTimedOutException) {
+        catch (ProcessTimedOutException $e) {
           // The process has been stopped, handle it as a failed attempt.
-          $job['timedOut'] = TRUE;
+          $job['timedOut'] = $e->isIdleTimeout() ? 'idle' : 'total';
         }
 
         if ($process->isRunning()) {
@@ -396,22 +434,23 @@ final class AcsfDrushCommands extends DrushCommands {
 
         if (!$process->isSuccessful() && $this->isConnectionFailure($process) && $job['connectionFailures'] < $connectionRetries && !$this->stopRequested) {
           // The site never got a fair attempt, so put it back at the front
-          // without using up one of its attempts, and pause new work until
-          // the network is back.
+          // without using up one of its attempts, and stop using the host
+          // until it is reachable again.
           $job['connectionFailures']++;
-          array_unshift($queue, array_intersect_key($job, array_flip([
-            'alias',
-            'host',
-            'attempt',
-            'connectionFailures',
-          ])));
-          if (!$outage) {
-            $outage = [
-              'alias' => $sites[$job['alias']],
-              'nextCheck' => microtime(TRUE) + 5,
-            ];
-            $this->writeAboveProgress($progress, sprintf('<comment>⚠</comment> Lost connection to %s. Pausing until it is reachable again.', $job['host']));
-            $this->sendSlackMessage(sprintf('Lost connection to `%s`. Updates paused until it is reachable again.', $job['host']));
+          array_unshift($queue, $this->requeueTask($job));
+          if (!isset($down[$job['host']])) {
+            $down[$job['host']] = microtime(TRUE) + 5;
+            $reachable = count(array_diff($allHosts, array_keys($down)));
+            $message = sprintf('Lost connection to `%s`. ', $job['host']) . match (TRUE) {
+              !$reachable => 'No webheads are reachable, so updates are paused until one is.',
+              (bool) $this->hostPool => sprintf('Using the other %d webhead(s) until it is reachable again.', $reachable),
+              default => 'Sites on it are paused until it is reachable again.',
+            };
+            $this->writeAboveProgress($progress, "<comment>⚠</comment> $message");
+            if (!$reachable && !$pauseNotified) {
+              $pauseNotified = TRUE;
+              $this->sendSlackMessage('No webheads are reachable. Updates are paused until one is.');
+            }
           }
           continue;
         }
@@ -427,12 +466,7 @@ final class AcsfDrushCommands extends DrushCommands {
           // Send it to the back of the queue so a struggling site doesn't
           // hold up the rest of the work.
           $job['attempt']++;
-          $queue[] = array_intersect_key($job, array_flip([
-            'alias',
-            'host',
-            'attempt',
-            'connectionFailures',
-          ]));
+          $queue[] = $this->requeueTask($job);
           $this->writeAboveProgress($progress, sprintf('<comment>↻</comment> %s failed (%s), will retry. Attempt %d of %d. Log: %s', $job['alias'], $this->exitCodeLabel($process, $job), $job['attempt'], $maxAttempts, $this->logFile($job['alias'])));
           continue;
         }
@@ -455,44 +489,63 @@ final class AcsfDrushCommands extends DrushCommands {
         }
       }
 
-      // While the network is down, check every so often if it's back.
-      if ($outage && microtime(TRUE) >= $outage['nextCheck']) {
-        if ($this->isReachable($outage['alias'])) {
-          $outage = NULL;
-          $this->writeAboveProgress($progress, '<info>✔</info> Connection restored. Resuming updates.');
-          $this->sendSlackMessage('Connection restored. Resuming updates.');
+      // Check every so often if the unreachable hosts are back.
+      foreach ($down as $host => $nextCheck) {
+        if (microtime(TRUE) < $nextCheck) {
+          continue;
+        }
+        if ($this->isReachable($host, $port)) {
+          unset($down[$host]);
+          $this->writeAboveProgress($progress, "<info>✔</info> Connection to $host restored.");
+          if ($pauseNotified) {
+            $pauseNotified = FALSE;
+            $this->sendSlackMessage("Connection to `$host` restored. Resuming updates.");
+          }
         }
         else {
-          $outage['nextCheck'] = microtime(TRUE) + 15;
+          $down[$host] = microtime(TRUE) + 15;
         }
       }
 
       // Hand the next site to every free slot.
       $now = microtime(TRUE);
-      for ($slot = 0; $slot < $concurrency && $queue && !$outage && !$this->stopRequested; $slot++) {
+      for ($slot = 0; $slot < $concurrency && $queue && !$this->stopRequested; $slot++) {
         if (isset($running[$slot]) || $slotReadyAt[$slot] > $now) {
           continue;
         }
 
-        $key = $this->nextQueueKey($queue, $hostLoad, $maxPerHost);
-        if ($key === NULL) {
-          // Every remaining site is on a host that is at capacity.
+        $next = $this->nextTask($queue, $hostLoad, $hostStarts, $down, $maxPerHost);
+        if ($next === NULL) {
+          // Every remaining site needs a host that is busy or unreachable.
           break;
         }
+        [$key, $host] = $next;
         $task = $queue[$key];
         unset($queue[$key]);
 
-        $process = $this->startSiteProcess($sites[$task['alias']], $command, $timeout);
+        // Track the gaps between output, to tune --idle-timeout.
+        $silence = (object) ['last' => $now, 'longest' => 0.0];
+        $process = $this->startSiteProcess($this->assignHost($sites[$task['alias']], $host), $command, $timeout, $idleTimeout, $silence);
 
-        $running[$slot] = $task + ['process' => $process, 'started' => $now];
-        $hostLoad[$task['host']] = ($hostLoad[$task['host']] ?? 0) + 1;
+        $running[$slot] = $task + [
+          'host' => $host,
+          'process' => $process,
+          'started' => $now,
+          'silence' => $silence,
+        ];
+        $hostLoad[$host] = ($hostLoad[$host] ?? 0) + 1;
+        $hostStarts[$host] = ($hostStarts[$host] ?? 0) + 1;
       }
 
       if ($this->stopRequested && !$running) {
         break;
       }
 
-      $progress->setMessage($outage ? 'paused, waiting for network' : (string) count($running), 'running');
+      $status = (string) count($running);
+      if ($down) {
+        $status = $running ? sprintf('%d, %d host(s) unreachable', count($running), count($down)) : 'paused, waiting for network';
+      }
+      $progress->setMessage($status, 'running');
       $progress->display();
       usleep(100000);
     }
@@ -514,11 +567,17 @@ final class AcsfDrushCommands extends DrushCommands {
   }
 
   /**
-   * Check if the site's webhost accepts connections on its SSH port.
+   * Get the SSH port from an alias's ssh options.
    */
-  private function isReachable(SiteAliasInterface $alias): bool {
-    $port = preg_match('/-p\s*(\d+)/', (string) $alias->get('ssh.options'), $matches) ? (int) $matches[1] : 22;
-    $socket = @fsockopen((string) $alias->get('host'), $port, $errorCode, $errorMessage, 5);
+  private function sshPort(SiteAliasInterface $alias): int {
+    return preg_match('/-p\s*(\d+)/', (string) $alias->get('ssh.options'), $matches) ? (int) $matches[1] : 22;
+  }
+
+  /**
+   * Check if a webhost accepts connections on its SSH port.
+   */
+  private function isReachable(string $host, int $port): bool {
+    $socket = @fsockopen($host, $port, $errorCode, $errorMessage, 5);
     if ($socket) {
       fclose($socket);
       return TRUE;
@@ -549,11 +608,16 @@ final class AcsfDrushCommands extends DrushCommands {
    *   Drush command.
    * @param float|null $timeout
    *   Timeout in seconds.
+   * @param float|null $idleTimeout
+   *   Seconds without output before the process is stopped.
+   * @param object $silence
+   *   Updated with the time of the last output ('last') and the longest gap
+   *   between output ('longest').
    *
    * @return \Symfony\Component\Process\Process
    *   The running process.
    */
-  private function startSiteProcess(SiteAliasInterface $alias, string $command, ?float $timeout): Process {
+  private function startSiteProcess(SiteAliasInterface $alias, string $command, ?float $timeout, ?float $idleTimeout, object $silence): Process {
     $process = $this->processManager()
       ->drush($alias, $command, [], ['yes' => TRUE]);
 
@@ -567,23 +631,61 @@ final class AcsfDrushCommands extends DrushCommands {
     }
 
     $process->setTimeout($timeout);
-    $process->start();
+    $process->setIdleTimeout($idleTimeout);
+    $process->start(function() use ($silence) {
+      $now = microtime(TRUE);
+      $silence->longest = max($silence->longest, $now - $silence->last);
+      $silence->last = $now;
+    });
     return $process;
   }
 
   /**
-   * Build the work queue, interleaving sites by webhost.
+   * Get the webheads to spread sites across.
    *
-   * Alternating hosts means the workers spread their load across every
-   * webhost instead of all hitting the same one at the start.
+   * @param string $env
+   *   Dev, test, or live.
+   * @param array $options
+   *   Command options.
+   *
+   * @return string[]
+   *   Host names, or an empty list to use the host in each site's alias.
+   */
+  private function resolveHostPool(string $env, array $options): array {
+    if ($options['use-alias-hosts']) {
+      return [];
+    }
+    $hosts = $options['hosts'] ? explode(',', (string) $options['hosts']) : (array) ($this->getConfig()
+      ->get("sws.acsf.hosts.$env") ?? []);
+    return array_values(array_unique(array_filter(array_map('trim', $hosts))));
+  }
+
+  /**
+   * Build the work queue.
+   *
+   * With a shared host pool, a site's host is picked when it starts. Without
+   * one, each site stays on its alias's host and the queue alternates between
+   * hosts, so the workers spread their load across every webhost instead of
+   * all hitting the same one at the start.
    *
    * @param \Consolidation\SiteAlias\SiteAliasInterface[] $sites
    *   Site aliases keyed by alias name.
    *
    * @return array
-   *   List of tasks with 'alias', 'host' and 'attempt' keys.
+   *   List of tasks with 'alias', 'pinnedHost', 'attempt' and
+   *   'connectionFailures' keys. 'pinnedHost' is NULL when any host will do.
    */
   private function buildQueue(array $sites): array {
+    $task = fn(string $name, ?string $host) => [
+      'alias' => $name,
+      'pinnedHost' => $host,
+      'attempt' => 1,
+      'connectionFailures' => 0,
+    ];
+    if ($this->hostPool) {
+      return array_map(fn($name) => $task($name, NULL), array_keys($sites));
+    }
+
     $byHost = [];
     foreach ($sites as $name => $alias) {
       $byHost[(string) $alias->get('host')][] = $name;
@@ -592,12 +694,7 @@ final class AcsfDrushCommands extends DrushCommands {
     $queue = [];
     while ($byHost) {
       foreach ($byHost as $host => &$names) {
-        $queue[] = [
-          'alias' => array_shift($names),
-          'host' => $host,
-          'attempt' => 1,
-          'connectionFailures' => 0,
-        ];
+        $queue[] = $task(array_shift($names), $host);
         if (!$names) {
           unset($byHost[$host]);
         }
@@ -608,25 +705,84 @@ final class AcsfDrushCommands extends DrushCommands {
   }
 
   /**
-   * Find the next task in the queue whose host has capacity.
+   * Get the queue entry for a finished job that needs to run again.
+   */
+  private function requeueTask(array $job): array {
+    return array_intersect_key($job, array_flip([
+      'alias',
+      'pinnedHost',
+      'attempt',
+      'connectionFailures',
+    ]));
+  }
+
+  /**
+   * Find the next task that can start, and the host to run it on.
+   *
+   * With a shared host pool, the site goes to the reachable host with the
+   * fewest running sites. Ties go to the host that has started the fewest
+   * sites, so the hosts take turns.
    *
    * @param array $queue
    *   Remaining tasks.
    * @param array $hostLoad
    *   Number of running jobs keyed by host.
+   * @param array $hostStarts
+   *   Number of sites started keyed by host.
+   * @param array $down
+   *   Unreachable hosts as keys.
    * @param int $maxPerHost
    *   Maximum jobs per host, 0 for no limit.
    *
-   * @return int|null
-   *   Queue key, or null if nothing can be started right now.
+   * @return array|null
+   *   The queue key and host, or null if nothing can be started right now.
    */
-  private function nextQueueKey(array $queue, array $hostLoad, int $maxPerHost): ?int {
+  private function nextTask(array $queue, array $hostLoad, array $hostStarts, array $down, int $maxPerHost): ?array {
+    $available = fn(string $host) => !isset($down[$host]) && (!$maxPerHost || ($hostLoad[$host] ?? 0) < $maxPerHost);
+
+    $poolHost = NULL;
+    $candidates = array_values(array_filter($this->hostPool, $available));
+    if ($candidates) {
+      usort($candidates, fn($a, $b) => [
+        $hostLoad[$a] ?? 0,
+        $hostStarts[$a] ?? 0,
+      ] <=> [$hostLoad[$b] ?? 0, $hostStarts[$b] ?? 0]);
+      $poolHost = $candidates[0];
+    }
+
     foreach ($queue as $key => $task) {
-      if (!$maxPerHost || ($hostLoad[$task['host']] ?? 0) < $maxPerHost) {
-        return $key;
+      $host = $task['pinnedHost'] ?? $poolHost;
+      if ($host !== NULL && $available($host)) {
+        return [$key, $host];
       }
     }
     return NULL;
+  }
+
+  /**
+   * Get a host's short name, e.g. web-1 for web-1.enterprise-g1.hosting.acquia.com.
+   */
+  private function shortHost(string $host): string {
+    return filter_var($host, FILTER_VALIDATE_IP) ? $host : (strstr($host, '.', TRUE) ?: $host);
+  }
+
+  /**
+   * Point a site alias at the host it will run on.
+   *
+   * Acquia aliases also tell drush which webhead they are on through the
+   * WEBHEAD environment variable, so that is kept in step.
+   */
+  private function assignHost(SiteAliasInterface $alias, string $host): SiteAliasInterface {
+    if ($alias->get('host') === $host) {
+      return $alias;
+    }
+    $alias->set('host', $host);
+    $envVars = (array) $alias->get('env-vars', []);
+    if (array_key_exists('WEBHEAD', $envVars)) {
+      $envVars['WEBHEAD'] = $this->shortHost($host);
+      $alias->set('env-vars', $envVars);
+    }
+    return $alias;
   }
 
   /**
@@ -681,11 +837,13 @@ final class AcsfDrushCommands extends DrushCommands {
   private function logAttempt(string $command, array $job, Process $process): void {
     $file = $this->logFile($job['alias']);
     $contents = sprintf(
-      "===== drush %s | attempt %d | %s | %ds =====\n$ %s\n\n--- stdout ---\n%s\n--- stderr ---\n%s\n\n",
+      "===== drush %s | attempt %d | %s | %s | %ds | longest silence %ds =====\n$ %s\n\n--- stdout ---\n%s\n--- stderr ---\n%s\n\n",
       $command,
       $job['attempt'],
+      $job['host'],
       $this->exitCodeLabel($process, $job),
       round(microtime(TRUE) - $job['started']),
+      round(max($job['silence']->longest, microtime(TRUE) - $job['silence']->last)),
       $process->getCommandLine(),
       $process->getOutput(),
       $process->getErrorOutput(),
@@ -785,7 +943,7 @@ final class AcsfDrushCommands extends DrushCommands {
    */
   private function exitCodeLabel(Process $process, array $job): string {
     if (!empty($job['timedOut'])) {
-      return 'timed out';
+      return $job['timedOut'] === 'idle' ? 'no output, idle timeout' : 'timed out';
     }
     if ($process->hasBeenSignaled()) {
       return 'signal ' . $process->getTermSignal();
@@ -896,6 +1054,181 @@ final class AcsfDrushCommands extends DrushCommands {
       $this->logger()
         ->warning('Failed to send slack notification. ' . $e->getMessage());
     }
+  }
+
+  /**
+   * Update sws.acsf.hosts in drush.yml from the Acquia Cloud API.
+   *
+   * `drush aliases` spreads each environment's Site Factory sites across the
+   * hosts in sws.acsf.hosts, and this command's site queue alternates between
+   * them. This fills that config with each environment's active webheads, so
+   * it can be refreshed when Acquia adds, replaces or retires servers.
+   */
+  #[CLI\Command(name: 'sws:acsf:update-hosts')]
+  #[CLI\Option(name: 'app-id', description: 'Acquia application ID. Defaults to command.sws.options.app-id config.')]
+  #[CLI\Option(name: 'app-key', description: 'Acquia Cloud API key. Defaults to the ACQUIA_KEY environment variable.')]
+  #[CLI\Option(name: 'app-secret', description: 'Acquia Cloud API secret. Defaults to the ACQUIA_SECRET environment variable.')]
+  #[CLI\Option(name: 'config-file', description: 'Drush config file to update, relative to the project root.')]
+  #[CLI\Option(name: 'dry-run', description: 'Show the hosts without changing the config file.')]
+  #[CLI\Usage(name: 'drush sws:acsf:update-hosts', description: 'Update drush/drush.yml using the ACQUIA_KEY and ACQUIA_SECRET environment variables.')]
+  #[CLI\Usage(name: 'drush sws:acsf:update-hosts --dry-run', description: 'Show each environment\'s active webheads.')]
+  public function updateHosts(array $options = [
+    'app-id' => InputOption::VALUE_REQUIRED,
+    'app-key' => InputOption::VALUE_REQUIRED,
+    'app-secret' => InputOption::VALUE_REQUIRED,
+    'config-file' => 'drush/drush.yml',
+    'dry-run' => FALSE,
+  ]
+  ): void {
+    foreach (['app-key' => 'ACQUIA_KEY', 'app-secret' => 'ACQUIA_SECRET'] as $option => $variable) {
+      if (!$this->input()->getOption($option) && getenv($variable)) {
+        $this->input()->setOption($option, getenv($variable));
+      }
+    }
+    $acquiaApi = $this->getAcquiaApi();
+    $appId = $this->input()->getOption('app-id');
+
+    try {
+      $hosts = $this->getActiveWebheads($acquiaApi, $appId);
+    }
+    catch (ApiErrorException | GuzzleException $e) {
+      throw new CommandFailedException('Unable to list servers: ' . $e->getMessage());
+    }
+
+    $file = Path::makeAbsolute($options['config-file'] ?: 'drush/drush.yml', $this->getDir());
+    if (!is_file($file)) {
+      throw new CommandFailedException("$file does not exist.");
+    }
+    $current = Yaml::parseFile($file)['sws']['acsf']['hosts'] ?? [];
+
+    $shortName = fn(string $host) => strstr($host, '.', TRUE) ?: $host;
+    $rows = [];
+    foreach ($hosts as $env => $envHosts) {
+      $before = array_values((array) ($current[$env] ?? []));
+      $rows[] = [
+        $env,
+        implode("\n", array_map($shortName, $envHosts)),
+        $before == $envHosts ? 'unchanged' : 'was ' . (implode(', ', array_map($shortName, $before)) ?: 'not set'),
+      ];
+    }
+    $this->io()->table(['Environment', 'Active webheads', 'Change'], $rows);
+
+    if ($options['dry-run']) {
+      $this->io()->note("Dry run: $file was not changed.");
+      return;
+    }
+    file_put_contents($file, $this->replaceHostsBlock((string) file_get_contents($file), $hosts));
+
+    // Make sure the result is still valid YAML with the new hosts.
+    $written = Yaml::parseFile($file)['sws']['acsf']['hosts'] ?? [];
+    foreach ($hosts as $env => $envHosts) {
+      if (array_values((array) ($written[$env] ?? [])) != $envHosts) {
+        throw new CommandFailedException("$file did not get the expected hosts for $env. Check the file.");
+      }
+    }
+    $this->io()->success("Updated sws.acsf.hosts in $file. Run `drush aliases` to use the new hosts.");
+  }
+
+  /**
+   * Get each environment's active webheads from the Acquia Cloud API.
+   *
+   * @return array
+   *   Sorted host names keyed by environment (dev, test, live). Environments
+   *   with no active webhead are left out.
+   */
+  private function getActiveWebheads(AcquiaApi $acquiaApi, string $appId): array {
+    $hosts = [];
+    foreach ($acquiaApi->acquiaEnvironments->getAll($appId) as $environment) {
+      $env = preg_replace('/^01/', '', $environment->name);
+      if (!in_array($env, ['dev', 'test', 'live'], TRUE)) {
+        continue;
+      }
+      $webheads = [];
+      foreach ($acquiaApi->acquiaServers->getAll($environment->uuid) as $server) {
+        if (in_array('web', $server->roles, TRUE) && !empty($server->flags->active_web) && $server->status === 'normal') {
+          $webheads[] = $server->hostname;
+        }
+      }
+      if ($webheads) {
+        sort($webheads);
+        $hosts[$env] = $webheads;
+      }
+      else {
+        $this->logger()
+          ->warning("The Acquia API lists no active webhead for $env, so its hosts are left as they are.");
+      }
+    }
+    if (!$hosts) {
+      throw new CommandFailedException("No dev, test or live environment with active webheads was found for application $appId.");
+    }
+    return $hosts;
+  }
+
+  /**
+   * Replace the environments in the sws.acsf.hosts block of a drush.yml.
+   *
+   * The rest of the file, comments included, is kept as it is. Environments
+   * missing from $hosts keep their current lines. The block is added if the
+   * file doesn't have one yet.
+   */
+  private function replaceHostsBlock(string $yaml, array $hosts): string {
+    $lines = explode("\n", $yaml);
+    $section = NULL;
+    $subsection = NULL;
+    $start = NULL;
+    foreach ($lines as $i => $line) {
+      if (preg_match('/^(\S[^:]*):/', $line, $matches)) {
+        $section = $matches[1];
+        $subsection = NULL;
+      }
+      elseif ($section === 'sws' && preg_match('/^  (\S[^:]*):/', $line, $matches)) {
+        $subsection = $matches[1];
+      }
+      elseif ($section === 'sws' && $subsection === 'acsf' && $line === '    hosts:') {
+        $start = $i;
+        break;
+      }
+    }
+
+    $existing = [];
+    if ($start === NULL) {
+      if (array_key_exists('sws', Yaml::parse($yaml) ?? [])) {
+        throw new CommandFailedException('The config file has an sws section but no `    hosts:` line under sws.acsf. Add sws.acsf.hosts by hand, then run this again.');
+      }
+      $lines = [...(end($lines) === '' ? array_slice($lines, 0, -1) : $lines), '', 'sws:', '  acsf:', '    hosts:', ''];
+      $start = count($lines) - 2;
+      $end = $start + 1;
+    }
+    else {
+      // The block runs until the first line indented less than its entries.
+      $end = $start + 1;
+      while ($end < count($lines) && (trim($lines[$end]) === '' || str_starts_with($lines[$end], '      '))) {
+        $end++;
+      }
+      // Leave trailing blank lines outside the block.
+      while ($end > $start + 1 && trim($lines[$end - 1]) === '') {
+        $end--;
+      }
+      $existing = Yaml::parse(implode("\n", array_map(fn($line) => substr($line, 4), array_slice($lines, $start, $end - $start))))['hosts'] ?? [];
+    }
+
+    $block = [
+      '    hosts:',
+      sprintf('      # Active webheads from the Acquia Cloud API, updated by `drush sws:acsf:update-hosts` on %s.', date('Y-m-d')),
+    ];
+    foreach (array_merge($existing, $hosts) as $env => $envHosts) {
+      $envHosts = array_values((array) $envHosts);
+      if (count($envHosts) === 1) {
+        $block[] = "      $env: {$envHosts[0]}";
+        continue;
+      }
+      $block[] = "      $env:";
+      foreach ($envHosts as $host) {
+        $block[] = "        - $host";
+      }
+    }
+    array_splice($lines, $start, $end - $start, $block);
+    return implode("\n", $lines);
   }
 
 }
