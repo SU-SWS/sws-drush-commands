@@ -11,6 +11,7 @@ use AcquiaCloudApi\Endpoints\DatabaseBackups;
 use AcquiaCloudApi\Endpoints\Databases;
 use AcquiaCloudApi\Endpoints\Environments;
 use AcquiaCloudApi\Endpoints\Notifications;
+use AcquiaCloudApi\Endpoints\Servers;
 
 /**
  * Acquia Cloud API endpoints used by the SWS commands.
@@ -32,6 +33,8 @@ final class AcquiaApi {
 
   public readonly Notifications $acquiaNotifications;
 
+  public readonly Servers $acquiaServers;
+
   public function __construct(string $appKey, string $appSecret) {
     $client = Client::factory(new Connector([
       'key' => $appKey,
@@ -43,6 +46,7 @@ final class AcquiaApi {
     $this->acquiaDatabases = new Databases($client);
     $this->acquiaDatabaseBackups = new DatabaseBackups($client);
     $this->acquiaNotifications = new Notifications($client);
+    $this->acquiaServers = new Servers($client);
   }
 
 }
